@@ -1,0 +1,226 @@
+# REST Client for VS Code — install extension: humao.rest-client
+# Click "Send Request" above any request block to run it.
+# Run them top-to-bottom the first time — later requests use variables
+# captured from earlier responses (e.g. @orderId, @token).
+
+###############################################################################
+# HEALTH CHECKS
+# These prove the containers are up and accepting connections.
+# "404 on localhost:8080" in the browser just means GET / has no route —
+# the API is fine. These /health routes confirm it.
+###############################################################################
+
+# @name bnplHealth
+GET http://localhost:8080/health
+
+###
+
+# @name merchantHealth
+GET http://localhost:8081/health
+
+
+###############################################################################
+# BNPL ENGINE — the write path
+# Creates orders and processes payments. All money in cents (integers).
+###############################################################################
+
+### 1. Create an order: $200.00 split into 4 installments
+# merchant_id and customer_id match the seed data in scripts/seed.sql
+# @name createOrder
+POST http://localhost:8080/api/v1/orders
+Content-Type: application/json
+
+{
+  "merchant_id": "a1111111-1111-1111-1111-111111111111",
+  "customer_id": "c1111111-1111-1111-1111-111111111111",
+  "total_cents": 20000,
+  "num_installments": 4
+}
+
+# Save the returned order ID for use below
+@orderId = {{createOrder.response.body.order.id}}
+@inst1Id = {{createOrder.response.body.installments[0].id}}
+@inst2Id = {{createOrder.response.body.installments[1].id}}
+
+
+### 2. Verify the split: should be [5000, 5000, 5000, 5000]
+GET http://localhost:8080/api/v1/orders/{{orderId}}
+
+
+### 3. Test the odd-cent split — $100.01 into 4 parts
+# Algorithm: [2501, 2500, 2500, 2500] — first installment gets the extra cent
+# Sum is guaranteed to equal 10001 exactly. No rounding.
+POST http://localhost:8080/api/v1/orders
+Content-Type: application/json
+
+{
+  "merchant_id": "a1111111-1111-1111-1111-111111111111",
+  "customer_id": "c2222222-2222-2222-2222-222222222222",
+  "total_cents": 10001,
+  "num_installments": 4
+}
+
+
+### 4. Pay the first installment on the $200 order
+# This should succeed and return status: "paid"
+# @name payInst1
+POST http://localhost:8080/api/v1/installments/{{inst1Id}}/pay
+Content-Type: application/json
+
+{
+  "amount_cents": 5000
+}
+
+
+### 5. Try to pay the same installment again — should return 409 Conflict
+# This tests SELECT FOR UPDATE: the row is locked, status is already "paid"
+POST http://localhost:8080/api/v1/installments/{{inst1Id}}/pay
+Content-Type: application/json
+
+{
+  "amount_cents": 5000
+}
+
+
+### 6. Try to pay with the wrong amount — should return 422
+# Financial systems must reject mismatched amounts, not silently accept them
+POST http://localhost:8080/api/v1/installments/{{inst2Id}}/pay
+Content-Type: application/json
+
+{
+  "amount_cents": 9999
+}
+
+
+### 7. Pay remaining installments — watch order status flip to "completed"
+POST http://localhost:8080/api/v1/installments/{{inst2Id}}/pay
+Content-Type: application/json
+
+{
+  "amount_cents": 5000
+}
+
+###
+
+@inst3Id = {{createOrder.response.body.installments[2].id}}
+@inst4Id = {{createOrder.response.body.installments[3].id}}
+
+POST http://localhost:8080/api/v1/installments/{{inst3Id}}/pay
+Content-Type: application/json
+
+{
+  "amount_cents": 5000
+}
+
+###
+
+POST http://localhost:8080/api/v1/installments/{{inst4Id}}/pay
+Content-Type: application/json
+
+{
+  "amount_cents": 5000
+}
+
+
+### 8. Verify the order is now "completed"
+# All installments paid → order status auto-transitions to "completed"
+GET http://localhost:8080/api/v1/orders/{{orderId}}
+
+
+### 9. List all orders for Acme Electronics (paginated)
+GET http://localhost:8080/api/v1/merchants/a1111111-1111-1111-1111-111111111111/orders?limit=10&offset=0
+
+
+###############################################################################
+# MERCHANT API — auth + dashboard read path
+###############################################################################
+
+### 10. Login with correct credentials — returns JWT
+# @name login
+POST http://localhost:8081/api/v1/auth/login
+Content-Type: application/json
+
+{
+  "email": "acme@example.com",
+  "password": "acme123"
+}
+
+@token = {{login.response.body.token}}
+
+
+### 11. Login with wrong password — should return 401
+# Same error message as "email doesn't exist" — no enumeration possible
+POST http://localhost:8081/api/v1/auth/login
+Content-Type: application/json
+
+{
+  "email": "acme@example.com",
+  "password": "wrongpassword"
+}
+
+
+### 12. Hit a protected endpoint without a token — should return 401
+GET http://localhost:8081/api/v1/dashboard/stats
+
+
+### 13. Dashboard stats — counts and total sales for Acme
+GET http://localhost:8081/api/v1/dashboard/stats
+Authorization: Bearer {{token}}
+
+
+### 14. Transaction list — paginated, direct Postgres read
+GET http://localhost:8081/api/v1/dashboard/transactions?limit=10&offset=0
+Authorization: Bearer {{token}}
+
+
+### 15. Search: exact name — routes through Elasticsearch
+GET http://localhost:8081/api/v1/dashboard/transactions?q=Alice
+Authorization: Bearer {{token}}
+
+
+### 16. Search: fuzzy match — "Alce" should still find "Alice Johnson"
+# fuzziness: AUTO in the ES query handles typos within edit distance 1
+GET http://localhost:8081/api/v1/dashboard/transactions?q=Alce
+Authorization: Bearer {{token}}
+
+
+### 17. Search: first name only
+GET http://localhost:8081/api/v1/dashboard/transactions?q=Bob
+Authorization: Bearer {{token}}
+
+
+### 18. Transaction detail — full order with installment timeline
+# Uses Alice's seeded order ID
+GET http://localhost:8081/api/v1/dashboard/transactions/d1111111-1111-1111-1111-111111111111
+Authorization: Bearer {{token}}
+
+
+### 19. Cross-merchant access attempt — should return 404
+# Fashion Forward's order, accessed with Acme's JWT.
+# The query includes AND merchant_id = $2, so this returns nothing.
+# Note: returns 404, not 403 — we don't confirm the order exists at all.
+GET http://localhost:8081/api/v1/dashboard/transactions/d3333333-3333-3333-3333-333333333333
+Authorization: Bearer {{token}}
+
+
+### 20. Login as Fashion Forward — different merchant, different data
+# @name loginFashion
+POST http://localhost:8081/api/v1/auth/login
+Content-Type: application/json
+
+{
+  "email": "fashion@example.com",
+  "password": "fashion123"
+}
+
+@tokenFashion = {{loginFashion.response.body.token}}
+
+
+### 21. Fashion Forward stats — only sees its own orders
+GET http://localhost:8081/api/v1/dashboard/stats
+Authorization: Bearer {{tokenFashion}}
+
+
+### 22. Fashion Forward can access its own order just fine
+GET http://localhost:8081/api/v1/dashboard/transactions/d3333333-3333-3333-3333-333333333333
+Authorization: Bearer {{tokenFashion}}

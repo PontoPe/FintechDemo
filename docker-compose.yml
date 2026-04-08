@@ -1,0 +1,131 @@
+services:
+
+  # ─────────────────────────────────────────────
+  # Infrastructure
+  # ─────────────────────────────────────────────
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: fintech-postgres
+    environment:
+      POSTGRES_USER: fintech
+      POSTGRES_PASSWORD: fintech_dev
+      POSTGRES_DB: bnpl
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fintech -d bnpl"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  elasticsearch:
+    image: elasticsearch:8.13.0
+    container_name: fintech-elasticsearch
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    ports:
+      - "9200:9200"
+    volumes:
+      - esdata:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health | grep -q '\"status\":\"green\"\\|\"status\":\"yellow\"'"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+
+  # ─────────────────────────────────────────────
+  # Database migrations
+  # Runs SQL files against Postgres, then exits.
+  # App services wait for this to complete successfully before starting.
+  #
+  # Why a separate service instead of running migrations in the app?
+  # The app might have multiple replicas. If each one runs migrations on startup,
+  # they race to CREATE TABLE — the first wins, the rest get errors and possibly crash.
+  # A dedicated migration service runs once, sequentially, before the apps start.
+  # ─────────────────────────────────────────────
+  migrate:
+    image: postgres:16-alpine
+    container_name: fintech-migrate
+    environment:
+      PGPASSWORD: fintech_dev
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./services/bnpl-engine/migrations/000001_init.up.sql:/sql/01_bnpl.sql
+      - ./services/merchant-api/migrations/000001_init.up.sql:/sql/02_merchant.sql
+      - ./scripts/seed.sql:/sql/03_seed.sql
+    # The `|| true` after each psql call makes the command succeed even if the SQL
+    # errors (e.g. "table already exists"). This makes migrations idempotent —
+    # safe to re-run on every `docker compose up` without blowing away existing data.
+    command: >
+      sh -c "
+        psql -h postgres -U fintech -d bnpl -f /sql/01_bnpl.sql || true &&
+        psql -h postgres -U fintech -d bnpl -f /sql/02_merchant.sql || true &&
+        psql -h postgres -U fintech -d bnpl -f /sql/03_seed.sql || true &&
+        echo 'Migrations complete'
+      "
+    restart: on-failure
+
+  # ─────────────────────────────────────────────
+  # Application services
+  # ─────────────────────────────────────────────
+
+  bnpl-engine:
+    build:
+      context: ./services/bnpl-engine
+      dockerfile: Dockerfile
+    container_name: fintech-bnpl-engine
+    ports:
+      - "8080:8080"
+    environment:
+      DATABASE_URL: postgres://fintech:fintech_dev@postgres:5432/bnpl?sslmode=disable
+      PORT: "8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  merchant-api:
+    build:
+      context: ./services/merchant-api
+      dockerfile: Dockerfile
+    container_name: fintech-merchant-api
+    ports:
+      - "8081:8081"
+    environment:
+      DATABASE_URL: postgres://fintech:fintech_dev@postgres:5432/bnpl?sslmode=disable
+      ELASTICSEARCH_URL: http://elasticsearch:9200
+      JWT_SECRET: change-this-to-a-long-random-secret-in-production
+      PORT: "8081"
+      CORS_ORIGIN: http://localhost:5173
+    depends_on:
+      postgres:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  merchant-dashboard:
+    build:
+      context: ./services/merchant-dashboard
+      dockerfile: Dockerfile
+    container_name: fintech-merchant-dashboard
+    ports:
+      - "3000:80"
+    depends_on:
+      - merchant-api
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  esdata:

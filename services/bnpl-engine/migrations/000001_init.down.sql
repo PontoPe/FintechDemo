@@ -1,0 +1,4 @@
+DROP TABLE IF EXISTS installments;
+DROP TABLE IF EXISTS orders;
+DROP TABLE IF EXISTS customers;
+DROP TABLE IF EXISTS merchants;
